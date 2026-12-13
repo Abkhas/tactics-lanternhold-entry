@@ -1,2 +1,5 @@
 .tmp/
 out/
+# The kit handout and its archive stay outside the entry.
+best-turn-based-tactics-game-*-kit/
+kit.tar.gz
