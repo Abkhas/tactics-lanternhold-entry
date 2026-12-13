@@ -49,6 +49,8 @@ export function installShots(app) {
     }
     battle.round = 6;
     battle.goal = GOAL_ROUT;
+    // The same step the app takes before it shows the debrief: the win is recorded first.
+    app.campaign.clear(battle);
     app.screen = SCREEN_DEBRIEF;
   }
 }

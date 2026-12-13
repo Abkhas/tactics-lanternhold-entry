@@ -4,7 +4,7 @@
 
 import { BOARD, CRISIS, FIELD, MONO, PALETTE, PANEL, TILE } from './config.js';
 import { bar, box, text, unitGlyph, wrap } from './paint.js';
-import { TERRAIN, GOAL_LOST, GOAL_NONE, goalText } from './battle.js';
+import { TERRAIN, GOAL_LOST, GOAL_NONE, damageFor, goalText } from './battle.js';
 import { ABILITIES, abilityList, classStats } from './units.js';
 
 export const SCREEN_TITLE = 'title';
@@ -144,7 +144,13 @@ function drawCampaign(ctx, app) {
     text(ctx, region.name, x + 22, y + 46, 26, PALETTE.text, 'left', '800');
     text(ctx, region.terrain, x + 22, y + 76, 17, PALETTE.muted, 'left', '500');
     text(ctx, `${cleared}/${missions.length} cleared`, x + cardW - 22, y + 76, 18, cleared === missions.length ? PALETTE.gold : PALETTE.squad, 'right', '700', MONO);
-    bar(ctx, x + 22, y + 94, cardW - 44, 12, cleared / missions.length, PALETTE.squad, '#26303d');
+    // One dot per mission: cleared, the next open one, or still locked.
+    const pitch = (cardW - 44) / missions.length;
+    missions.forEach((m, i) => {
+      const done = app.campaign.isCleared(m);
+      const isOpen = app.campaign.isOpen(m);
+      box(ctx, x + 22 + i * pitch, y + 94, pitch - 3, 12, done ? PALETTE.squad : isOpen ? PALETTE.gold : '#26303d', null, 0, 3);
+    });
     const op = missions.find((mission) => mission.op);
     text(ctx, op ? `Operation: ${op.name}` : '', x + 22, y + 136, 16, PALETTE.gold, 'left', '600');
     const allCleared = cleared === missions.length;
@@ -208,7 +214,8 @@ function drawBoard(ctx, app) {
   for (const tile of map.tiles) {
     const x = frame.x + tile.x * S;
     const y = frame.y + tile.y * S;
-    ctx.fillStyle = TERRAIN_FILL[tile.terrain] ?? PALETTE.tile;
+    // A faint checker keeps the grid readable on open ground without adding a second colour.
+    ctx.fillStyle = TERRAIN_FILL[tile.terrain] ?? ((tile.x + tile.y) % 2 === 0 ? PALETTE.tile : PALETTE.tileAlt);
     ctx.fillRect(x + 1, y + 1, S - 2, S - 2);
     drawTerrainMark(ctx, tile, x, y, S);
     ctx.strokeStyle = '#0d131c';
@@ -294,9 +301,11 @@ function drawBoard(ctx, app) {
     const by = cy + S * 0.3;
     ctx.fillStyle = '#0b0f16';
     ctx.fillRect(cx - bw / 2, by, bw, 8);
-    ctx.fillStyle = unit.side === 'squad' ? (ratio > 0.5 ? PALETTE.squad : ratio > 0.25 ? PALETTE.gold : PALETTE.cinder) : PALETTE.cinder;
+    // Squad bars never use Cinder's red: a wounded ally reads orange, so red always means foe.
+    ctx.fillStyle = unit.side === 'squad' ? (ratio > 0.5 ? PALETTE.squad : ratio > 0.25 ? PALETTE.gold : PALETTE.heat) : PALETTE.cinder;
     ctx.fillRect(cx - bw / 2, by, bw * ratio, 8);
-    outlineText(ctx, `${unit.hp}`, cx, by + 22, 15, '#ffffff');
+    // The label never slides under the crisis strip: the bottom row clamps to the board's edge.
+    outlineText(ctx, `${unit.hp}`, cx, Math.min(by + 22, BOARD.y + BOARD.h + 4), 15, isActive ? PALETTE.gold : '#ffffff');
     if (unit.mark > 0) {
       ctx.fillStyle = PALETTE.gold;
       ctx.beginPath();
@@ -442,15 +451,36 @@ function drawPanel(ctx, app) {
     // The resolution log: the last entries, newest last, each wrapped to the panel, with their exact numbers.
     const ly = oy + 66;
     text(ctx, 'RESOLUTION', x, ly, 13, PALETTE.muted, 'left', '800');
-    const lines = battle.log.slice(-4);
+    const lines = battle.log.slice(-3);
+    const iy = PANEL.y + PANEL.h - 132;
     let ry = ly + 22;
-    lines.forEach((line, index) => {
+    for (let index = 0; index < lines.length; index += 1) {
       const isLast = index === lines.length - 1;
-      for (const row of wrap(ctx, `› ${line.text}`, width - 4, 13, isLast ? '700' : '500', 2)) {
+      for (const row of wrap(ctx, `› ${lines[index].text}`, width - 4, 13, isLast ? '700' : '500', 2)) {
+        // The log never draws into the intent block below it.
+        if (ry > iy - 8) break;
         text(ctx, row, x, ry, 13, isLast ? PALETTE.text : PALETTE.muted, 'left', isLast ? '700' : '500');
         ry += 18;
       }
       ry += 2;
+    }
+    // Cinder intent: each foe's plan in words, with the exact damage when it strikes this turn.
+    text(ctx, 'CINDER INTENT', x, iy, 13, PALETTE.muted, 'left', '800');
+    const threats = [];
+    for (const [id, plan] of battle.plans) {
+      const foe = battle.units.find((u) => u.id === id);
+      const target = battle.units.find((u) => u.id === plan.target);
+      if (!foe || !foe.alive || !target || !target.alive) continue;
+      threats.push({ foe, target, plan, hit: plan.attacking ? damageFor(battle, foe, target).hit : null });
+    }
+    // Strikes first, hardest first: a mover's hit is not priced here, since it hits from a new tile.
+    threats.sort((a, b) => (b.hit ?? -1) - (a.hit ?? -1));
+    if (threats.length > 3) text(ctx, `+${threats.length - 3} more`, x + width, iy, 13, PALETTE.dim, 'right', '700');
+    threats.slice(0, 3).forEach((row, index) => {
+      const rowY = iy + 24 + index * 22;
+      // The foe's HP separates two foes of one class (two Wisps read as Wi 8 and Wi 3).
+      text(ctx, `${unitTag(row.foe)} ${row.foe.hp} → ${unitTag(row.target)}`, x, rowY, 16, PALETTE.cinder, 'left', '700', MONO);
+      text(ctx, row.hit !== null ? `-${row.hit} HP` : `to ${row.plan.x},${row.plan.y}`, x + width, rowY, 16, row.hit !== null ? PALETTE.gold : PALETTE.muted, 'right', '700', MONO);
     });
     // Par and solver: the tables' figure and the plain plan's, never a grade.
     const solved = app.solverFor(battle.mission);
@@ -509,7 +539,7 @@ function drawDebrief(ctx, app) {
   text(ctx, outcome, 56, 246, 20, PALETTE.text, 'left', '600');
   text(ctx, `Turns ${battle.round} of ${app.roundLimit} · Par ${mission.par} · Solver ${app.solverFor(mission).won ? app.solverFor(mission).turns : 'loss'}`, 56, 284, 20, PALETTE.gold, 'left', '700', MONO);
   text(ctx, 'THE LEDGER - every hit, with its exact terms', 56, 328, 16, PALETTE.muted, 'left', '800');
-  const rows = battle.ledger.slice(-8);
+  const rows = battle.ledger.slice(-6);
   let ry = 360;
   for (const line of rows) {
     const color = line.kind === 'hit' ? PALETTE.text : line.kind === 'down' ? PALETTE.cinder : PALETTE.muted;
@@ -523,5 +553,14 @@ function drawDebrief(ctx, app) {
   ctx.fillStyle = PALETTE.panelEdge;
   ctx.fillRect(56, ry + 14, FIELD.width - 112, 2);
   text(ctx, `Squad HP ${battle.units.filter((u) => u.side === 'squad' && u.alive).reduce((sum, u) => sum + u.hp, 0)} · Cinder HP ${battle.units.filter((u) => u.side === 'cinder' && u.alive).reduce((sum, u) => sum + u.hp, 0)} · hits ${battle.ledger.filter((l) => l.kind === 'hit').length} · damage ${dealt} · units down ${downed}`, 56, ry + 52, 18, PALETTE.muted, 'left', '600', MONO);
+  // Where this mission sits in its region: the count, the bar and the next mission.
+  const region = app.campaign.regions[mission.region];
+  const regionMissions = app.campaign.missions.filter((m) => m.region === mission.region);
+  const cleared = regionMissions.filter((m) => app.campaign.isCleared(m)).length;
+  const next = regionMissions.find((m) => app.campaign.isOpen(m));
+  const fy = FIELD.height - 92;
+  text(ctx, `${region.name} · ${cleared}/${regionMissions.length} cleared`, 56, fy, 15, PALETTE.muted, 'left', '700');
+  bar(ctx, 56, fy + 12, 300, 12, cleared / regionMissions.length, PALETTE.squad, '#26303d');
+  text(ctx, next ? `Next: ${next.name}` : 'Region cleared', FIELD.width - 56, fy + 20, 17, PALETTE.gold, 'right', '700');
   drawBottomBar(ctx, 'ENTER continue to the campaign');
 }
